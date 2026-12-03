@@ -37,14 +37,19 @@ if (cmd === "tasks") {
   const e = process.env;
   // Which memory files did the agent open? Looks at tool calls in the session
   // files; an append (">> memory/inbox.md") doesn't count as reading. Approximate.
-  const memory = new Set();
+  const memory = new Set(), confirmed = new Set();
   for (const f of walk(e.RUN_SESSIONS || "")) {
+    const pending = new Map();
     for (const line of fs.readFileSync(f, "utf8").split("\n")) {
-      if (!line.includes("toolCall")) continue;
+      if (!line.includes("toolCall")) continue; // matches toolCallId on results too
       let entry;
       try { entry = JSON.parse(line); } catch { continue; }
+      const msg = entry.message;
+      if (msg?.role === 'toolResult' && !msg.isError && pending.has(msg.toolCallId)) confirmed.add(pending.get(msg.toolCallId));
       for (const b of entry.message?.content ?? []) {
         if (b?.type !== "toolCall") continue;
+        const file = String(b.arguments?.path || '').replaceAll('\\', '/').match(/(?:^|\/)memory\/([\w-]+\.md)$/);
+        if (b.name === 'read' && file) pending.set(b.id, file[1]);
         const text = JSON.stringify(b.arguments ?? {});
         for (const m of text.matchAll(/(>>\s*)?memory[\\/]+([\w-]+\.md)/g)) if (!m[1]) memory.add(m[2]);
       }
@@ -59,7 +64,8 @@ if (cmd === "tasks") {
     test_edited: e.RUN_TEST_EDITED === "yes",
     timed_out: e.RUN_TIMED_OUT === "yes", seconds: Number(e.RUN_SECONDS || 0),
     turns: usage.turns ?? 0, tokens: usage.tokens ?? 0, cost_usd: usage.cost ?? 0,
-    memory_files_read: [...memory].sort(),
+    memory_files_read: [...memory].sort(), // legacy approximate metric
+    memory_files_confirmed_read: [...confirmed].sort(), // successful read tools; excludes shell and implicit context
   };
   fs.mkdirSync(path.dirname(a[0]), { recursive: true });
   fs.appendFileSync(a[0], JSON.stringify(row) + "\n");

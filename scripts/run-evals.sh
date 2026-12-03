@@ -40,9 +40,10 @@ TIMEOUT="${EVAL_TIMEOUT:-1500}"          # seconds per Pi run
 # Pi skips its .pi/skills.
 PI_FLAGS="${EVAL_PI_FLAGS:---approve}"
 
-SETUPS="none memory dreaming"; GROUP="all"; REPEATS=3; ONLY=""; SUITE="easy"; MANUAL="no"; ROUNDS=""; MAX_RUNS=""; RUN_COUNT=0; MODEL=""; PROVIDER=""; LABEL=""
+PAIRED=no; SETUPS="none memory dreaming"; GROUP="all"; REPEATS=3; ONLY=""; SUITE="easy"; MANUAL="no"; ROUNDS=""; MAX_RUNS=""; RUN_COUNT=0; MODEL=""; PROVIDER=""; LABEL=""
 while [ $# -gt 0 ]; do
   case "$1" in
+    --paired) PAIRED=yes; shift ;;
     --suite)   SUITE="$2"; shift 2 ;;
     --manual)  MANUAL="yes"; shift ;;
     --rounds)  ROUNDS="$2"; shift 2 ;;
@@ -91,6 +92,12 @@ if [ -n "$MODEL" ] || [ -n "$LABEL" ]; then
   RUNS="$(dirname "$RUNS")/models/$TAG/$(basename "$RUNS")"
   RESULTS="${RESULTS%.json}-$TAG.json"
 fi
+if [ "$PAIRED" = yes ]; then
+  [[ "$ROUNDS" =~ ^[0-9]+$ ]] && [ "$ROUNDS" -ge 2 ] && [ -n "$LABEL" ] && [ -z "$ONLY" ] || { echo '--paired requires --rounds >= 2, a fresh --label, and all tasks' >&2; exit 2; }
+  SETUPS='memory dreaming'
+  if [ -e "$WORK" ] && [ ! -f "$WORK/.paired" ]; then echo 'Use a fresh paired label.' >&2; exit 2; fi
+  mkdir -p "$WORK"; touch "$WORK/.paired"
+elif [ -f "$WORK/.paired" ]; then echo 'Resume this label with --paired.' >&2; exit 2; fi
 STATE="$WORK/state"
 LEARN="$WORK/learn"
 # --max-runs: stop between runs, once this call has done that many.
@@ -243,9 +250,16 @@ if [ -n "$ROUNDS" ]; then
             && git add -A && git commit -qm "Start" )
       fi
     fi
+    if [ "$PAIRED:$setup" = yes:dreaming ] && [ ! -f "$WORK/dreaming/.seeded" ]; then
+      git -C "$CUR_HOME" fetch -q "$WORK/memory/home" refs/tags/paired-round-1
+      git -C "$CUR_HOME" reset --hard -q FETCH_HEAD
+      touch "$WORK/dreaming/.seeded"
+    fi
     for round in $(seq "$ROUNDS"); do
       SESS_BASE="$WORK/sessions/$setup/round-$round"
+      if [ "$PAIRED:$setup:$round" = yes:dreaming:1 ]; then SESS_BASE="$WORK/sessions/memory/round-1"; fi
       while read -r id group; do
+        [ "$PAIRED:$setup:$round" != yes:dreaming:1 ] || break  # shared baseline, never score twice
         [ -z "$ONLY" ] || [ "$ONLY" = "$id" ] || continue
         node scripts/eval-results.mjs has "$RUNS" "$setup" "$id" "$round" && continue
         echo "== $setup / round $round / $id"
@@ -267,6 +281,7 @@ if [ -n "$ROUNDS" ]; then
       # End of the round, once: note how big memory got, then dream if this setup dreams.
       [ -z "$ONLY" ] && [ ! -f "$WORK/$setup/round-$round.done" ] || continue
       mkdir -p "$WORK/$setup"
+      if [ "$PAIRED:$setup:$round" = yes:memory:1 ]; then git -C "$CUR_HOME" tag -f paired-round-1 HEAD; fi
       [ "$setup" = "none" ] || extra "{\"kind\":\"memory\",\"setup\":\"$setup\",\"round\":$round,\"memory_tokens\":$(mem_tokens "$CUR_HOME")}"
       if [ "$setup" = "dreaming" ] && [ "$round" -lt "$ROUNDS" ]; then
         echo "== dreaming pass after round $round"

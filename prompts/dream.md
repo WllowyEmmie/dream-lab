@@ -43,7 +43,8 @@ Move each verified inbox line to the file it belongs in:
 - `CONTRADICTION: ...` -> fix or remove the note it contradicts, then add the
   corrected rule to `conventions.md` if it's a rule
 - `NOTE: ...` -> `conventions.md` if it's a rule for this repo; otherwise drop it
-- Merge duplicates and near-duplicates into one note. Keep the clearer wording.
+- Merge only duplicates of the same decision. One independently useful rule per bullet: never combine unrelated tasks just to save space.
+- For each new or changed rule, include a compact source reference (session JSONL basename and line number) before the last-used date. S-numbers alone are not stable across rounds. Inspect the original if the excerpt doesn't support the claim. Do not store raw transcript text.
 
 Then empty `inbox.md` back to its header (the title and the two lines under it).
 
@@ -65,7 +66,7 @@ Remove a note when any of these is true:
 
 When you finish, all files in `memory/` together must fit in MEMORY_BUDGET
 (about 4 characters per token). Memory has to compress, not grow:
-1. Merge notes that say related things into one shorter note.
+1. Merge equivalent notes only; keep independent rules separate.
 2. Shorten wording: keep the rule, the file and the fix; drop explanations.
 3. Only if it still doesn't fit, remove the notes with the oldest `last used`
    dates first, even if they're younger than 14 days.
