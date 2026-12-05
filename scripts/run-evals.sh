@@ -92,12 +92,23 @@ if [ -n "$MODEL" ] || [ -n "$LABEL" ]; then
   RUNS="$(dirname "$RUNS")/models/$TAG/$(basename "$RUNS")"
   RESULTS="${RESULTS%.json}-$TAG.json"
 fi
+# Hard suites require a passed learning task before advancing. Keep legacy data separate.
+GATE=no
+if [[ "$SUITE" != easy ]]; then
+  GATE=yes
+  if [[ -n "$ROUNDS" && -n "$ONLY" ]]; then echo 'Gated rounds require the complete task sequence; omit --task.' >&2; exit 2; fi
+  LEARN_ATTEMPTS=${EVAL_LEARN_ATTEMPTS:-3}
+  [[ "$LEARN_ATTEMPTS" =~ ^[1-9][0-9]*$ ]] || { echo 'EVAL_LEARN_ATTEMPTS must be positive' >&2; exit 2; }
+  [ -n "$LABEL" ] || { echo 'Use a fresh --label for the gated hard/veryhard protocol.' >&2; exit 2; }
+  if [[ ! -f "$WORK/.learning-gate-v1" && ( -e "$WORK" || -e "$RUNS" ) ]]; then echo 'Legacy run: choose a fresh --label.' >&2; exit 2; fi
+fi
 if [ "$PAIRED" = yes ]; then
   [[ "$ROUNDS" =~ ^[0-9]+$ ]] && [ "$ROUNDS" -ge 2 ] && [ -n "$LABEL" ] && [ -z "$ONLY" ] || { echo '--paired requires --rounds >= 2, a fresh --label, and all tasks' >&2; exit 2; }
   SETUPS='memory dreaming'
   if [ -e "$WORK" ] && [ ! -f "$WORK/.paired" ]; then echo 'Use a fresh paired label.' >&2; exit 2; fi
   mkdir -p "$WORK"; touch "$WORK/.paired"
 elif [ -f "$WORK/.paired" ]; then echo 'Resume this label with --paired.' >&2; exit 2; fi
+if [[ "$GATE" = yes ]]; then mkdir -p "$WORK"; touch "$WORK/.learning-gate-v1"; fi
 STATE="$WORK/state"
 LEARN="$WORK/learn"
 # --max-runs: stop between runs, once this call has done that many.
@@ -195,9 +206,11 @@ do_task() {  # <setup> <group> <task> <repeat> <folder>
   rm -rf "$sess"
   before="$(cksum < "$dir/tasks/$id/test_task.py")"
   started=$SECONDS
-  run_pi "$dir" "$sess" "$sess.txt" \
-    "$ASK tasks/$id/TASK.md. Follow AGENTS.md."
-  [ -z "${AFTER_PI:-}" ] || "$AFTER_PI" "$dir" "$id"     # before the hidden test is copied in
+  local attempt=1 prompt="$ASK tasks/$id/TASK.md. Follow AGENTS.md." out="$sess.txt" gated=no
+  if [[ "$GATE:$group" = yes:learn ]]; then gated=yes; fi
+  while :; do
+  run_pi "$dir" "$sess" "$out" "$prompt"
+  if [[ "$gated" = no && -n "${AFTER_PI:-}" ]]; then "$AFTER_PI" "$dir" "$id"; fi
   local seconds=$((SECONDS - started)) visible="no" passed="no" edited="no" timed="no" hidden="0 0" tlimit=()
   command -v timeout > /dev/null && tlimit=(timeout 120)     # in case the code under test never returns
   [ "$PI_STATUS" -eq 124 ] && timed="yes"
@@ -213,6 +226,21 @@ do_task() {  # <setup> <group> <task> <repeat> <folder>
   fi
   # Passed = the visible test and every hidden test pass, and the test file is untouched.
   if [ "$visible" = "yes" ] && [ "$edited" = "no" ] && [ "${hidden% *}" = "${hidden#* }" ]; then passed="yes"; fi
+  if [[ "$gated" = yes ]]; then
+    # Never expose hidden tests or their bytecode to a retry or a later learner.
+    rm -f "$dir/tasks/$id/test_hidden.py"; find "$dir/tasks/$id" -name 'test_hidden*.pyc' -delete
+    [[ "$timed" = no ]] || passed=no
+    printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$setup" "$rep" "$id" "$attempt" "$passed" "$seconds" >> "$STATE/learning-attempts.tsv"
+    if [[ "$passed" != yes ]]; then
+      if (( attempt >= LEARN_ATTEMPTS )); then echo "Blocked: $id did not pass in $attempt attempts; no later task released." >&2; exit 1; fi
+      attempt=$((attempt + 1)); out="$sess.retry-$attempt.txt"
+      prompt="Continue tasks/$id/TASK.md in this workspace. The previous attempt did not qualify. Check the task requirements, run the visible tests, and leave the original tests unchanged. Follow AGENTS.md."
+      continue
+    fi
+  fi
+  break
+  done
+  if [[ "$gated" = yes && -n "${AFTER_PI:-}" ]]; then "$AFTER_PI" "$dir" "$id"; fi
   RUN_MODEL="${MODEL:-default}" RUN_LABEL="$LABEL" RUN_SETUP="$setup" RUN_GROUP="$group" RUN_TASK="$id" RUN_REPEAT="$rep" RUN_PASSED="$passed" RUN_VISIBLE="$visible" \
     RUN_HIDDEN_PASSED="${hidden% *}" RUN_HIDDEN_TOTAL="${hidden#* }" \
     RUN_TEST_EDITED="$edited" RUN_TIMED_OUT="$timed" RUN_SECONDS="$seconds" RUN_SESSIONS="$sess" \
@@ -347,7 +375,7 @@ if [ "$needs_memory" = "yes" ] && [ ! -f "$STATE/learned" ]; then
     grep -qxF "$id" "$STATE/learned.txt" && continue
     echo "== learning: $id"
     add_task "$id" "$LEARN"
-    ( cd "$LEARN" && git add -A && gitq commit -qm "Add task $id" )
+    ( cd "$LEARN" && git add -A && gitq commit -qm "Add task $id" --allow-empty )
     do_task learning learn "$id" 1 "$LEARN"
     ( cd "$LEARN" && git add -A && gitq commit -qm "After task $id" --allow-empty )
     echo "$id" >> "$STATE/learned.txt"
