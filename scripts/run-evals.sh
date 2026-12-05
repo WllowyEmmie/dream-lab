@@ -97,10 +97,11 @@ GATE=no
 if [[ "$SUITE" != easy ]]; then
   GATE=yes
   if [[ -n "$ROUNDS" && -n "$ONLY" ]]; then echo 'Gated rounds require the complete task sequence; omit --task.' >&2; exit 2; fi
-  LEARN_ATTEMPTS=${EVAL_LEARN_ATTEMPTS:-3}
-  [[ "$LEARN_ATTEMPTS" =~ ^[1-9][0-9]*$ ]] || { echo 'EVAL_LEARN_ATTEMPTS must be positive' >&2; exit 2; }
+  # 0 = retry ordinary learning failures until pass or operator interruption.
+  LEARN_ATTEMPTS=${EVAL_LEARN_ATTEMPTS:-0}
+  [[ "$LEARN_ATTEMPTS" =~ ^(0|[1-9][0-9]*)$ ]] || { echo 'EVAL_LEARN_ATTEMPTS must be zero or positive' >&2; exit 2; }
   [ -n "$LABEL" ] || { echo 'Use a fresh --label for the gated hard/veryhard protocol.' >&2; exit 2; }
-  if [[ ! -f "$WORK/.learning-gate-v1" && ( -e "$WORK" || -e "$RUNS" ) ]]; then echo 'Legacy run: choose a fresh --label.' >&2; exit 2; fi
+  if [[ ! -f "$WORK/.learning-feedback-v2" && ( -e "$WORK" || -e "$RUNS" ) ]]; then echo 'Legacy run: choose a fresh --label.' >&2; exit 2; fi
 fi
 if [ "$PAIRED" = yes ]; then
   [[ "$ROUNDS" =~ ^[0-9]+$ ]] && [ "$ROUNDS" -ge 2 ] && [ -n "$LABEL" ] && [ -z "$ONLY" ] || { echo '--paired requires --rounds >= 2, a fresh --label, and all tasks' >&2; exit 2; }
@@ -108,7 +109,7 @@ if [ "$PAIRED" = yes ]; then
   if [ -e "$WORK" ] && [ ! -f "$WORK/.paired" ]; then echo 'Use a fresh paired label.' >&2; exit 2; fi
   mkdir -p "$WORK"; touch "$WORK/.paired"
 elif [ -f "$WORK/.paired" ]; then echo 'Resume this label with --paired.' >&2; exit 2; fi
-if [[ "$GATE" = yes ]]; then mkdir -p "$WORK"; touch "$WORK/.learning-gate-v1"; fi
+if [[ "$GATE" = yes ]]; then mkdir -p "$WORK"; touch "$WORK/.learning-feedback-v2"; fi
 STATE="$WORK/state"
 LEARN="$WORK/learn"
 # --max-runs: stop between runs, once this call has done that many.
@@ -207,7 +208,10 @@ do_task() {  # <setup> <group> <task> <repeat> <folder>
   before="$(cksum < "$dir/tasks/$id/test_task.py")"
   started=$SECONDS
   local attempt=1 prompt="$ASK tasks/$id/TASK.md. Follow AGENTS.md." out="$sess.txt" gated=no
-  if [[ "$GATE:$group" = yes:learn ]]; then gated=yes; fi
+  if [[ "$GATE:$group" = yes:learn ]]; then
+    gated=yes
+    if [[ "$setup" != none ]]; then prompt+=" Before finishing, append a short learning note: relevant rule, evidence from a visible test, and where the rule applies. If you fixed a failure, name the implementation change and the test that verifies it."; fi
+  fi
   while :; do
   run_pi "$dir" "$sess" "$out" "$prompt"
   if [[ "$gated" = no && -n "${AFTER_PI:-}" ]]; then "$AFTER_PI" "$dir" "$id"; fi
@@ -215,7 +219,9 @@ do_task() {  # <setup> <group> <task> <repeat> <folder>
   command -v timeout > /dev/null && tlimit=(timeout 120)     # in case the code under test never returns
   [ "$PI_STATUS" -eq 124 ] && timed="yes"
   [ "$(cksum < "$dir/tasks/$id/test_task.py")" = "$before" ] || edited="yes"
-  if ( cd "$dir/tasks/$id" && PYTHONDONTWRITEBYTECODE=1 ${tlimit[@]+"${tlimit[@]}"} "$PY" -m unittest -q test_task ) > /dev/null 2>&1; then
+  local visible_log=/dev/null
+  if [[ "$gated" = yes ]]; then visible_log="$sess.visible-$attempt.txt"; fi
+  if ( cd "$dir/tasks/$id" && PYTHONDONTWRITEBYTECODE=1 ${tlimit[@]+"${tlimit[@]}"} "$PY" -m unittest -v test_task ) > "$visible_log" 2>&1; then
     visible="yes"
   fi
   # The hidden test is only copied in now, after Pi has finished.
@@ -231,10 +237,23 @@ do_task() {  # <setup> <group> <task> <repeat> <folder>
     rm -f "$dir/tasks/$id/test_hidden.py"; find "$dir/tasks/$id" -name 'test_hidden*.pyc' -delete
     [[ "$timed" = no ]] || passed=no
     printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$setup" "$rep" "$id" "$attempt" "$passed" "$seconds" >> "$STATE/learning-attempts.tsv"
+    local verdict=FAIL cases feedback advice=''
+    if [[ "$passed" = yes ]]; then verdict=PASS; fi
+    cases="$(grep -E '^test[^ ]* .* \.\.\. (ok|FAIL|ERROR)$' "$visible_log" | cut -c1-180 | head -12 | tr '\n' ';' || true)"
+    feedback="$id round $rep attempt $attempt: $verdict; visible=$visible; visible cases: ${cases:-see visible test output}; test edited=$edited; timeout=$timed; hidden checks passed=${hidden% *}/${hidden#* }."
+    local prevlog='' diagnosis
+    if (( attempt > 1 )); then prevlog="$sess.visible-$((attempt - 1)).txt"; fi
+    diagnosis="$(PYTHONIOENCODING=utf-8 "$PY" "$REPO/scripts/learning-feedback.py" "$visible_log" "$prevlog" "$visible" "$edited" "$timed" "$hidden")"
+    if [[ -n "$diagnosis" ]]; then feedback+=$'\n'"$diagnosis"; fi
+    printf '%s\n' "$feedback" >> "$sess.feedback.txt"
+    if [[ "$setup" != none ]]; then
+      printf '\n- Attempt outcome (grader): %s\n' "$feedback" >> "$dir/memory/inbox.md"
+      advice='In memory/inbox.md record: symptom and test; hypothesis and how you checked it; actual file/function changed; regression check and result; and the reusable rule with its scope. If a hypothesis failed, say so instead of repeating that fix. If the cause is still unknown, record what you ruled out and the next check. Do not treat a hypothesis as a rule.'
+    fi
     if [[ "$passed" != yes ]]; then
-      if (( attempt >= LEARN_ATTEMPTS )); then echo "Blocked: $id did not pass in $attempt attempts; no later task released." >&2; exit 1; fi
+      if (( LEARN_ATTEMPTS > 0 && attempt >= LEARN_ATTEMPTS )); then echo "Blocked: $id did not pass in $attempt attempts; no later task released." >&2; exit 1; fi
       attempt=$((attempt + 1)); out="$sess.retry-$attempt.txt"
-      prompt="Continue tasks/$id/TASK.md in this workspace. The previous attempt did not qualify. Check the task requirements, run the visible tests, and leave the original tests unchanged. Follow AGENTS.md."
+      prompt="Continue tasks/$id/TASK.md in this workspace. Grader feedback: $feedback Diagnose the failure, repair the code, rerun the visible tests and keep the original tests unchanged. $advice Follow AGENTS.md."
       continue
     fi
   fi
